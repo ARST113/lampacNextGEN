@@ -41,7 +41,9 @@ public class ModInit : IModuleLoaded, IModuleOnline
 
     void updateConf()
     {
-        conf = ModuleInvoke.Init("Phantom", new ModuleConf("Phantom", "https://api.apbugall.org", "https://aport-as.allarknow.online", "22c8122334d050de1bfc97bd08aa5e", "", true)
+        // The old aport node can issue media URLs without their live CDN session.
+        // theatre supplies the same catalogue together with WS session parameters.
+        conf = ModuleInvoke.Init("Phantom", new ModuleConf("Phantom", "https://api.apbugall.org", "https://theatre.stravers.live", "22c8122334d050de1bfc97bd08aa5e", "", true)
         {
             enable = true,
             m4s = true, // 4k
@@ -50,6 +52,12 @@ public class ModInit : IModuleLoaded, IModuleOnline
             httpversion = 2,
             headers = Http.defaultFullHeaders
         });
+
+        // Migrate only the discontinued default host. Keep custom partner
+        // hosts and tokens untouched.
+        if (conf.linkhost?.Contains("aport-as.allarknow.online", System.StringComparison.OrdinalIgnoreCase) == true &&
+            conf.token == "22c8122334d050de1bfc97bd08aa5e")
+            conf.linkhost = "https://theatre.stravers.live";
 
         conf.streamproxy = true;
     }
