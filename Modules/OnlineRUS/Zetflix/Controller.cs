@@ -218,7 +218,8 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
         if (await IsRequestBlocked(rch: !string.IsNullOrEmpty(init.secret_token), rch_check: !play))
             return badInitMsg;
 
-        var cache = await InvokeCacheResult<DirectData>($"zetflix:view:stream:{init.secret_token}:{init.token}:{token_movie}:{t}:{s}:{e}:{init.m4s}:{directors_cut}", 20, async cacheEntry =>
+        // A CDN authorization is a per-viewer session, never a global episode cache.
+        var cache = await InvokeCacheResult<DirectData>($"zetflix:view:stream:{init.secret_token}:{init.token}:{token_movie}:{t}:{s}:{e}:{init.m4s}:{directors_cut}:{HttpContext.Request.Query["uid"]}", 20, async cacheEntry =>
         {
             DirectData data = await ResolveStreamData(token_movie, t, s, e, directors_cut, kinopoisk_id, imdb_id);
 
@@ -362,12 +363,24 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
         return headers;
     }
 
-    async Task<string> LiveEdgeHash()
+    async Task<string> LiveEdgeHash(string tokenMovie = null, string translation = null, int season = 0, int episode = 0)
     {
-        string edge = await ZetflixGuard.ForHost(LiveOrigin()).GetTokenAsync();
+        // A CDN URL belongs to exactly one /bnsi player session. Prefer that
+        // session's WS edge_hash rather than a different viewer's global token.
+        string user = HttpContext.Request.Query["uid"].ToString();
+        string edge = ZetflixSessionManager.GetStreamEdgeHash(user, tokenMovie, translation, season, episode);
+
+        // Give a newly created WS session time to receive its first config_update.
+        for (int attempt = 0; string.IsNullOrEmpty(edge) && attempt < 8 &&
+             ZetflixSessionManager.HasStreamSession(user, tokenMovie, translation, season, episode);
+             attempt++)
+        {
+            await Task.Delay(150);
+            edge = ZetflixSessionManager.GetStreamEdgeHash(user, tokenMovie, translation, season, episode);
+        }
 
         if (string.IsNullOrEmpty(edge))
-            edge = ZetflixSessionManager.GetGlobalEdgeHash();
+            edge = await ZetflixGuard.ForHost(LiveOrigin()).GetTokenAsync();
 
         return edge;
     }
@@ -399,7 +412,7 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
             string text = await LiveFetchText(candidate.Trim(), edgeHash);
 
             // смешивать выходы нельзя: ссылка, выданная одному IP, у другого отдаёт 403
-            if (string.IsNullOrEmpty(text) && liveUseProxy)
+            if (string.IsNullOrEmpty(text) && (!liveUseProxy || !init.useproxy))
                 text = await httpHydra.Get(candidate.Trim(), safety: true, addheaders: LiveHeaders(edgeHash));
 
             if (!string.IsNullOrEmpty(text) && text.Contains("#EXTM3U"))
@@ -781,9 +794,10 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
         if (await IsRequestBlocked(rch: false))
             return badInitMsg;
 
-        string edge = await LiveEdgeHash();
+        string edge = await LiveEdgeHash(tm, t, s, e);
         string ctx = LiveCtx(tm, t, s, e, dc != 0, kp, im);
         string raw = UriFromB64(u);
+        string user = HttpContext.Request.Query["uid"].ToString();
 
         // ключи шифрования и прочие одиночные ресурсы — отдаём свежий прокси-линк
         if (k == "r")
@@ -791,13 +805,14 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
             if (string.IsNullOrEmpty(raw))
                 return OnError("raw");
 
+            ZetflixSessionManager.TrackStreamSegment(user, tm, t, s, e, raw);
             if (await LiveStreamBytes(raw, edge))
                 return new EmptyResult();
 
             return OnError("raw");
         }
 
-        var cache = await InvokeCacheResult<DirectData>($"zetflix:live:stream:{init.token}:{tm}:{t}:{s}:{e}:{dc}:{init.m4s}", TimeSpan.FromSeconds(60), async cacheEntry =>
+        var cache = await InvokeCacheResult<DirectData>($"zetflix:live:stream:{init.token}:{tm}:{t}:{s}:{e}:{dc}:{init.m4s}:{user}", TimeSpan.FromSeconds(60), async cacheEntry =>
         {
             DirectData data = await ResolveStreamData(tm, t, s, e, dc != 0, kp, im);
 
@@ -807,6 +822,9 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
             return cacheEntry.Success(data);
         });
 
+        // A cache miss just created the session in ResolveBnsiStream. Refresh
+        // this request's token with the newly available session-specific hash.
+        edge = await LiveEdgeHash(tm, t, s, e);
         string master = cache.IsSuccess ? LivePickQuality(cache.Value, q) : null;
 
         // площадка не ответила — работаем с тем, что пришло от плеера
@@ -817,6 +835,7 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
 
             if (k != "p")
             {
+                ZetflixSessionManager.TrackStreamSegment(user, tm, t, s, e, raw);
                 if (await LiveStreamBytes(raw, edge))
                     return new EmptyResult();
 
@@ -895,6 +914,7 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
         var segs = await LiveSegments(variantUrl, edge, q, lvl, tm, t, s, e);
         string segUrl = LiveSegmentUrl(segs, i) ?? raw;
 
+        ZetflixSessionManager.TrackStreamSegment(user, tm, t, s, e, segUrl);
         if (!string.IsNullOrEmpty(segUrl) && await LiveStreamBytes(segUrl, edge))
             return new EmptyResult();
 
@@ -925,6 +945,7 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
                 var segsFresh = await LiveSegments(variantFresh, edge, q, lvlFresh, tm, t, s, e);
                 string segUrlFresh = LiveSegmentUrl(segsFresh, i);
 
+                ZetflixSessionManager.TrackStreamSegment(user, tm, t, s, e, segUrlFresh);
                 if (!string.IsNullOrEmpty(segUrlFresh) && await LiveStreamBytes(segUrlFresh, edge))
                     return new EmptyResult();
             }
@@ -1123,7 +1144,17 @@ public class ZetflixController : BaseOnlineController<ModuleConf>
 
         if (!string.IsNullOrEmpty(bnsiResp.pnr) && !string.IsNullOrEmpty(bnsiResp.pnk))
         {
-            ZetflixSessionManager.GetOrCreate(bnsiResp.pnr, bnsiResp.pnk, linkHost);
+            System.Net.IWebProxy wsProxy = null;
+            try
+            {
+                // Match the WARP exit of the manifest + segment HttpClient.
+                if (init.useproxy && init.proxy?.list != null && init.proxy.list.Length > 0)
+                    wsProxy = ProxyManager.ConfigureWebProxy(init.proxy, init.proxy.list.First()).proxy;
+            }
+            catch { }
+            ZetflixSessionManager.GetOrCreate(bnsiResp.pnr, bnsiResp.pnk, linkHost, wsProxy);
+            ZetflixSessionManager.BindStream(HttpContext.Request.Query["uid"].ToString(),
+                token_movie, t, s, e, bnsiResp.pnk);
         }
         _ = Task.Run(() => ZetflixGuard.ForHost(linkHost).GetTokenAsync());
 
