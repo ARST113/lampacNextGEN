@@ -359,18 +359,40 @@ public class PhantomController : BaseOnlineController<ModuleConf>
 
         string memkey = $"phantom:{id_file}:{token_movie}";
 
-        if (!hybridCache.TryGetValue(memkey, out (StreamData watch, List<StreamQualityDto> streams) cache))
+        if (!hybridCache.TryGetValue(memkey, out (StreamData watch, List<StreamQualityDto> streams) cache) ||
+            cache.watch?.CanRefresh != true || cache.streams is not { Count: > 0 })
         {
             cache = await goMovie($"{init.linkhost}/?token_movie={token_movie}&token={init.token}", id_file);
-            if (cache.streams.Count == 0)
+            if (cache.watch?.CanRefresh != true || cache.streams is not { Count: > 0 })
                 return OnError();
 
-            hybridCache.Set(memkey, cache, DateTime.Now.AddMinutes(10));
+            if (!await cache.watch.EnsureReadyAsync(HttpContext.RequestAborted).ConfigureAwait(false))
+                return OnError();
+
+            PhantomSessions.Register(cache.watch);
+            // A live session must not be serialized into the disk-backed cache.
+            hybridCache.Set(memkey, cache, DateTime.Now.AddMinutes(10), inmemory: true);
+        }
+        else if (!await cache.watch.EnsureReadyAsync(HttpContext.RequestAborted).ConfigureAwait(false))
+        {
+            // A stale SID must not poison a newly started viewer with 403.
+            PhantomSessions.Remove(cache.watch.id);
+            cache = await goMovie($"{init.linkhost}/?token_movie={token_movie}&token={init.token}", id_file);
+            if (cache.watch?.CanRefresh != true || cache.streams is not { Count: > 0 } ||
+                !await cache.watch.EnsureReadyAsync(HttpContext.RequestAborted).ConfigureAwait(false))
+                return OnError();
+
+            PhantomSessions.Register(cache.watch);
+            hybridCache.Set(memkey, cache, DateTime.Now.AddMinutes(10), inmemory: true);
         }
 
         var streamquality = new StreamQualityTpl();
         foreach (var item in cache.streams)
-            streamquality.Append(HostStreamProxy(item.link, userdata: cache.watch), item.quality);
+            streamquality.Append(HostStreamProxy(item.link, userdata: new PhantomStreamRef
+            {
+                id = cache.watch.id,
+                resolution = item.quality.TrimEnd('p')
+            }), item.quality);
 
         var first = streamquality.Firts();
 
@@ -557,6 +579,50 @@ public class PhantomController : BaseOnlineController<ModuleConf>
                 if (page == null)
                     return default;
 
+                var moviesReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                page.Response += async (_, response) =>
+                {
+                    if (response.Request.Method != "POST" || !response.Url.Contains("/movies/"))
+                        return;
+                    if (response.Status < 200 || response.Status >= 300)
+                    {
+                        moviesReady.TrySetResult(false);
+                        return;
+                    }
+
+                    try
+                    {
+                        var jo = JsonConvert.DeserializeObject<JObject>(
+                            await response.TextAsync().ConfigureAwait(false));
+                        watch.wsUrl = jo?.Value<string>("pnr");
+                        watch.sid = jo?.Value<string>("pnk");
+                        watch.playlistTokens = (jo?["pnc"] as JArray)?.Values<string>()
+                            .Where(x => !string.IsNullOrWhiteSpace(x)).ToArray() ?? Array.Empty<string>();
+
+                        var selectedItem = jo?["hlsSource"]?.Children<JObject>()
+                            .FirstOrDefault(x => (bool?)x["default"] == true)
+                            ?? jo?["hlsSource"]?.FirstOrDefault() as JObject;
+
+                        watch.trackId = selectedItem?["audioId"]?.ToString() ?? "1";
+                        if (selectedItem?["quality"] is JObject qualities)
+                        {
+                            foreach (var q in qualities.Properties())
+                            {
+                                if (!init.m4s && (q.Name == "2160" || q.Name == "1440"))
+                                    continue;
+
+                                string link = ((string)q.Value ?? string.Empty)
+                                    .Split(new[] { " or " }, StringSplitOptions.RemoveEmptyEntries)
+                                    .FirstOrDefault()?.Trim();
+                                if (!string.IsNullOrEmpty(link))
+                                    streams.Add(new StreamQualityDto(link, $"{q.Name}p"));
+                            }
+                        }
+                        moviesReady.TrySetResult(streams.Count > 0 && watch.CanRefresh);
+                    }
+                    catch { moviesReady.TrySetResult(false); }
+                };
+
                 await page.RouteAsync("**/*", async route =>
                 {
                     try
@@ -571,71 +637,27 @@ public class PhantomController : BaseOnlineController<ModuleConf>
                         else if (route.Request.Method == "POST" && route.Request.Url.Contains("/movies/"))
                         {
                             string newUrl = Regex.Replace(route.Request.Url, "/[0-9]+$", $"/{id_file}");
-
-                            var fetchHeaders = route.Request.Headers;
-                            fetchHeaders.TryAdd("Accept-Encoding", "gzip, deflate, br, zstd");
-                            fetchHeaders.TryAdd("Cache-Control", "no-cache");
-                            fetchHeaders.TryAdd("DNT", "1");
-                            fetchHeaders.TryAdd("Pragma", "no-cache");
-                            fetchHeaders.TryAdd("Priority", "u=1, i");
-                            fetchHeaders.TryAdd("Sec-Fetch-Dest", "empty");
-                            fetchHeaders.TryAdd("Sec-Fetch-Mode", "cors");
-                            fetchHeaders.TryAdd("Sec-Fetch-Site", "same-origin");
-                            fetchHeaders.TryAdd("Sec-Fetch-Storage-access", "active");
-
-                            var fetchResponse = await route.FetchAsync(new RouteFetchOptions
+                            // Keep Chromium's native POST, cookies and Guard proof.
+                            // Route.FetchAsync creates a different HTTP session and
+                            // the upstream may omit pnr/pnk from its response.
+                            await route.ContinueAsync(new RouteContinueOptions
                             {
-                                Url = newUrl,
-                                Method = "POST",
-                                Headers = fetchHeaders,
-                                PostData = route.Request.PostDataBuffer
-                            }).ConfigureAwait(false);
-
-                            string json = await fetchResponse.TextAsync().ConfigureAwait(false);
-                            var jo = JsonConvert.DeserializeObject<JObject>(json);
-
-                            var selectedItem =
-                                jo["hlsSource"]
-                                    .Children<JObject>()
-                                    .FirstOrDefault(x => (bool?)x["default"] == true)
-                                ??
-                                jo["hlsSource"]
-                                    .FirstOrDefault() as JObject;
-
-                            foreach (var q in selectedItem["quality"].Children<JProperty>())
-                            {
-                                if (!init.m4s && (q.Name == "2160" || q.Name == "1440"))
-                                    continue;
-
-                                string link = (string)q.Value;
-                                if (string.IsNullOrWhiteSpace(link))
-                                    continue;
-
-                                link = link
-                                    .Split(new[] { " or " }, StringSplitOptions.RemoveEmptyEntries)
-                                    .FirstOrDefault()
-                                    .Trim();
-
-                                streams.Add(new StreamQualityDto(link, $"{q.Name}p"));
-                            }
-
-                            await route.FulfillAsync(new RouteFulfillOptions
-                            {
-                                Status = fetchResponse.Status,
-                                Body = json,
-                                Headers = fetchResponse.Headers
+                                Url = newUrl
                             }).ConfigureAwait(false);
                         }
-                        else if (route.Request.Url.EndsWith("/master.m3u8"))
+                        else if (route.Request.Url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
                         {
                             watch.requestReferer = route.Request.Headers["referer"];
                             watch.requestOrigin = route.Request.Headers["origin"];
+                            // Capture the real player Origin and Referer. The live WS
+                            // config_update replaces this initial edge_hash shortly.
                             watch.edge_hash = route.Request.Headers["accepts-controls"];
 
                             if (init.debug)
                                 Console.WriteLine(JsonConvert.SerializeObject(watch, Formatting.Indented));
 
                             browser.SetPageResult(route.Request.Url);
+                            await route.AbortAsync().ConfigureAwait(false);
                         }
                         else
                         {
@@ -663,6 +685,12 @@ public class PhantomController : BaseOnlineController<ModuleConf>
                 PlaywrightBase.GotoAsync(page, "https://kinogo-go.tv/");
 
                 await browser.WaitPageResult(15);
+                try
+                {
+                    if (!await moviesReady.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+                        return default;
+                }
+                catch { return default; }
             }
 
             return (watch, streams);
